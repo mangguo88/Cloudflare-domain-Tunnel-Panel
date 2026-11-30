@@ -1,4 +1,8 @@
 // Cloudflare Worker: Cloudflare domain-Tunnel 管理面板
+// v6 (2026-11-30): 域名加 CDN 回源设置 —— DNS 回源 A/CNAME + 代理开关真实落 DNS, 回源端口只记面板 D1/KV
+// v7 (2026-11-30): 侧栏 Tunnel 管理下单独加 CDN 回源栏（独立视图，复用 v6 弹窗与 /api/cdn_origin）
+// v8 (2026-11-30): CDN 栏顶部列全部域名+创建回源，下面统一列表带绿/黄/红状态圆点（/api/cdn_status 检测）
+// v8 补（2026-11-30，aa 定）：三色状态说明写进 CDN 回源栏提示区
 // 环境变量 (Settings → Variables and Secrets):
 //   CF_ACCOUNT_ID    账户 ID，创建token时显示
 //   CF_API_TOKEN     API 令牌, 权限: 
@@ -161,6 +165,76 @@ async function upsertCname(env, zoneId, hostname, tunnelId) {
     content: tunnelId + ".cfargotunnel.com",
     proxied: true,
   });
+}
+
+// ---- ★ v6 CDN 回源设置 (2026-11-30) ----
+// 面板里记一份: 回源类型/地址/代理/端口; DNS 里落一条真实记录, Cloudflare 就按它回源。
+// 存储键 (D1/KV, 按账号隔离): cdn_origin:<账号ID> = { [hostname]: {type, target, proxied, port, updatedAt} }
+// 端口只记在面板里 (DNS 记录本身没有端口字段), 不发往 Cloudflare。
+// 安全底线: 绝不碰 Tunnel/Pages 的绑定记录 —— 主机名已有 CNAME 指向 *.cfargotunnel.com
+// 或 *.pages.dev 时直接拒绝; A 与 CNAME 互斥, 已有对面类型时也不自动删, 让用户先到 DNS 手动处理。
+const CDN_ORIGIN_KEY = (acc) => "cdn_origin:" + (acc || "");
+const isIPv4 = (s) => /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]\d|\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]\d|\d)){3}$/.test(s || "");
+const isHost = (s) => /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(s || "");
+async function getCdnOrigins(env, acc) {
+  if (!store(env)) return {};
+  const v = await storeGet(env, CDN_ORIGIN_KEY(acc));
+  return v && typeof v === "object" ? v : {};
+}
+// 按主机名把回源落到 DNS: 建新记录, 或只改已有的同类型单条记录; 其他情况一律拒绝, 不删不盖
+async function applyCdnDns(env, zoneId, hostname, type, target, proxied) {
+  const recs = await cf(env, `/zones/${zoneId}/dns_records?name=${encodeURIComponent(hostname)}`);
+  const list = Array.isArray(recs) ? recs : [];
+  const bound = list.find((r) => r.type === "CNAME" && (/\.cfargotunnel\.com$/i.test(r.content || "") || /\.pages\.dev$/i.test(r.content || "")));
+  if (bound) throw new Error(`主机名 ${hostname} 已绑定 ${/cfargotunnel/i.test(bound.content) ? "Tunnel" : "Pages"} (CNAME → ${bound.content}), 不能改成回源记录, 请换一个主机名`);
+  const same = list.filter((r) => r.type === type);
+  const other = list.filter((r) => r.type !== type && (r.type === "A" || r.type === "CNAME"));
+  if (other.length) throw new Error(`主机名 ${hostname} 已有 ${other[0].type} 记录 (${other[0].content}), 与回源 ${type} 记录互斥, 请先到 Cloudflare DNS 删除后再试`);
+  if (same.length > 1) throw new Error(`主机名 ${hostname} 已有 ${same.length} 条 ${type} 记录, 请先到 Cloudflare DNS 只留一条后再试`);
+  if (same.length === 1) {
+    const r = same[0];
+    if (r.content === target && r.proxied === proxied) return false; // 已是目标状态, DNS 不动
+    await cf(env, `/zones/${zoneId}/dns_records/${r.id}`, "PUT", { type, name: hostname, content: target, proxied });
+    return true;
+  }
+  await cf(env, `/zones/${zoneId}/dns_records`, "POST", { type, name: hostname, content: target, proxied });
+  return true;
+}
+// ---- ★ v8 CDN 回源状态检测 (2026-11-30) ----
+// 三态: 绿=正常使用中 (DNS 与面板一致 + 代理开 + 探测通); 黄=不使用 (代理关, 仅 DNS);
+// 红=失效 (DNS 缺失/内容不一致/代理状态不一致, 或探测不通)。探测复用 probeWorkerHosts。
+async function checkCdnStatus(env, acc, origins) {
+  const hosts = Object.keys(origins || {}).sort();
+  const out = {};
+  if (!hosts.length) return out;
+  const zones = await listZones(env);
+  const needProbe = [];
+  for (const h of hosts) {
+    const o = origins[h];
+    const zone = zoneForHost(zones, h);
+    if (!zone) { out[h] = { state: "red", note: "域名不属于当前账号" }; continue; }
+    let recs = [];
+    try { recs = await cf(env, `/zones/${zone.id}/dns_records?name=${encodeURIComponent(h)}`); }
+    catch (e) { out[h] = { state: "red", note: "读取 DNS 失败: " + String((e && e.message) || e) }; continue; }
+    const list = Array.isArray(recs) ? recs : [];
+    const same = list.filter((r) => r.type === o.type);
+    if (!same.length) { out[h] = { state: "red", note: "DNS 里没有这条 " + o.type + " 回源记录" }; continue; }
+    if (same.length > 1) { out[h] = { state: "red", note: "DNS 里有 " + same.length + " 条 " + o.type + " 记录，请先到 Cloudflare DNS 只留一条" }; continue; }
+    const r = same[0];
+    if (r.content !== o.target) { out[h] = { state: "red", note: "DNS 内容与面板设置不一致 (DNS: " + r.content + ")" }; continue; }
+    if (r.proxied !== o.proxied) { out[h] = { state: "red", note: "DNS 代理状态与面板设置不一致" }; continue; }
+    if (!o.proxied) { out[h] = { state: "yellow", note: "不使用：仅 DNS，未走 CDN 回源" }; continue; }
+    needProbe.push(h);
+  }
+  if (needProbe.length) {
+    const results = await probeWorkerHosts(needProbe);
+    for (const pr of results) {
+      out[pr.hostname] = pr.ok
+        ? { state: "green", note: "正常使用中 · HTTP " + pr.status + " · " + pr.ms + "ms" }
+        : { state: "red", note: "失效：探测不通" + (pr.status ? " (HTTP " + pr.status + ")" : " (" + (pr.error || "无响应") + ")") };
+    }
+  }
+  return out;
 }
 
 // 根据完整域名找到所属 Zone (取最长匹配)
@@ -1047,6 +1121,47 @@ async function handleApi(request, env, path) {
     return json({ results, at: Date.now() });
   }
 
+  // ★ v6 CDN 回源设置: 保存=先落 DNS 再记面板 (端口只存面板); 删除=只清面板记录, DNS 记录保留
+  if (path === "/api/cdn_origin") {
+    requireKv(env);
+    const action = str(d.action);
+    const hostname = str(d.hostname).toLowerCase().replace(/\.$/, "");
+    if (!isHost(hostname)) return json({ error: "主机名格式不正确" }, 400);
+    const zones = await listZones(env);
+    const zone = zoneForHost(zones, hostname);
+    if (!zone) return json({ error: "主机名 " + hostname + " 不属于当前账号的任何域名" }, 400);
+    const origins = await getCdnOrigins(env, acc);
+    if (action === "delete") {
+      if (!origins[hostname]) return json({ error: "该主机名没有回源设置" }, 400);
+      delete origins[hostname];
+      await storePut(env, CDN_ORIGIN_KEY(acc), origins);
+      return json({ ok: true, hostname, origins });
+    }
+    if (action !== "save") return json({ error: "未知操作" }, 400);
+    const type = str(d.type).toUpperCase();
+    const target = str(d.target).trim();
+    const proxied = d.proxied === true || d.proxied === "1" || d.proxied === 1;
+    const port = str(d.port).trim();
+    if (type !== "A" && type !== "CNAME") return json({ error: "回源类型只能是 A 或 CNAME" }, 400);
+    if (type === "A" && !isIPv4(target)) return json({ error: "A 记录的回源地址须是 IPv4 地址, 如 1.2.3.4" }, 400);
+    if (type === "CNAME" && (!isHost(target) || isIPv4(target) || target.toLowerCase() === hostname))
+      return json({ error: "CNAME 的回源地址须是另一个域名, 不能是 IP, 也不能指向自己" }, 400);
+    if (port !== "" && !/^\d+$/.test(port)) return json({ error: "回源端口须是数字" }, 400);
+    if (port !== "" && (+port < 1 || +port > 65535)) return json({ error: "回源端口须在 1-65535 之间" }, 400);
+    const dnsChanged = await applyCdnDns(env, zone.id, hostname, type, target, proxied);
+    const rec = { type, target, proxied, port: port === "" ? "" : +port, updatedAt: Date.now() };
+    origins[hostname] = rec;
+    await storePut(env, CDN_ORIGIN_KEY(acc), origins);
+    return json({ ok: true, hostname, dnsChanged, origin: rec, origins });
+  }
+
+  // ★ v8 CDN 回源状态检测: 只在 CDN 栏打开时调, 不拖慢仪表板
+  if (path === "/api/cdn_status") {
+    const origins = await getCdnOrigins(env, acc);
+    const status = await checkCdnStatus(env, acc, origins);
+    return json({ status, at: Date.now() });
+  }
+
   if (path === "/api/domains_detail") {
     const zones = await listZones(env);
     
@@ -1065,7 +1180,8 @@ async function handleApi(request, env, path) {
       res.forEach(r => { if(Array.isArray(r)) dns.push(...r); });
     } catch(e) {}
 
-    return json({ zones, workers, dns });
+    const origins = await getCdnOrigins(env, acc);
+    return json({ zones, workers, dns, origins });
   }
 
   if (path === "/api/detail") {
@@ -1493,6 +1609,7 @@ background:var(--side2);color:var(--sub);font-size:12px;line-height:1;cursor:poi
       <a data-v="dash" class="on"><span class="i">📊</span>仪表板</a>
       <a data-v="workers"><span class="i">🧩</span>Worker 管理</a>
       <a data-v="tunnels"><span class="i">⚙️</span>Tunnel 管理</a>
+      <a data-v="cdn"><span class="i">📡</span>CDN 回源</a>
       <a data-v="tg"><span class="i">✈️</span>Telegram 配置</a>
     </nav>
     <div class="foot"><a href="#" id="logout"><span class="i">👤</span><span class="lt">退出登录</span><span class="lo">⇥</span></a></div>
@@ -1559,6 +1676,21 @@ background:var(--side2);color:var(--sub);font-size:12px;line-height:1;cursor:poi
         <div class="card">
           <h3><span>隧道列表</span><span class="hint" id="sum" style="margin:0"></span></h3>
           <div id="list"><div class="empty">加载中...</div></div>
+        </div>
+      </section>
+
+      <section class="view" id="v-cdn">
+        <div class="card">
+          <h3><span>全部域名</span><span class="pill" id="cdn_zones_pill">-</span></h3>
+          <div class="hint">当前账号下托管的域名；点域名后面的「＋ 创建回源」给它设回源，设好的回源统一列在下面一栏。</div>
+          <div id="cdn_zones"><div class="empty">加载中...</div></div>
+        </div>
+        <div class="card">
+          <h3><span>CDN 回源</span><span class="pill" id="cdn_pill">-</span></h3>
+          <div class="hint">全部域名下已设置的 CDN 回源（按主机名）：回源记录（A / CNAME + 代理开关）真实写入 DNS，端口只记在面板里；点「编辑」改，「清除」只删面板记录、DNS 记录保留。</div>
+<div class="hint" style="margin-top:6px">🟢 绿，正常使用中：DNS 里的记录和面板设置一致、代理开着、再去探测 https://主机名/ 能通，后面会写 HTTP 状态和耗时；<br>🟡 黄，不使用：代理关着（仅 DNS，没走 CDN 回源），这种不探测；<br>🔴 红，失效：DNS 里没有这条记录、内容被改得和面板不一致、代理状态不一致，或者探测不通，后面会写具体原因。</div>
+          <div style="display:flex;justify-content:flex-end;margin-bottom:6px"><button class="btn sm" data-act="cdn-new">＋ 设置回源</button><button class="btn sm" id="cdn_reload" style="margin-left:6px">↻ 重新加载</button></div>
+          <div id="cdn_list"><div class="empty">加载中...</div></div>
         </div>
       </section>
 
@@ -1702,6 +1834,25 @@ background:var(--side2);color:var(--sub);font-size:12px;line-height:1;cursor:poi
     <div class="preview" id="r_pv"></div>
     <div class="btns"><button class="btn gray" id="r_cancel">关闭</button><button class="btn" id="r_add">＋ 添加路由</button></div>
   </div>
+</div>
+<div class="modal" id="mCdn">
+  <h3><span>CDN 回源设置</span><button class="x" id="cdn_x">✕</button></h3>
+  <div class="hint">保存后先改 DNS 记录（A / CNAME + 代理开关），回源端口只记在面板里。已有 Tunnel / Pages 绑定的主机名不能改回源。</div>
+  <label>主机名</label>
+  <div class="row">
+    <input id="cdn_sub" class="sub" placeholder="子域名(留空为根域名)" autocapitalize="off" autocomplete="off">
+    <select id="cdn_zone" class="zone"></select>
+  </div>
+  <div class="preview" id="cdn_pv"></div>
+  <label>回源类型</label>
+  <select id="cdn_type"><option value="A">A 记录 · 回源 IP</option><option value="CNAME">CNAME · 回源域名</option></select>
+  <label>回源地址</label>
+  <input id="cdn_target" placeholder="A: 源站 IP，如 1.2.3.4；CNAME: 回源域名" autocapitalize="off" autocomplete="off" spellcheck="false">
+  <label>代理状态</label>
+  <select id="cdn_proxied"><option value="1">开启 CDN 代理（橙色云，走 CDN 回源）</option><option value="0">仅 DNS（灰色云，不走 CDN）</option></select>
+  <label>回源端口（只记面板，不写 DNS）</label>
+  <input id="cdn_port" placeholder="如 8080（可空）" inputmode="numeric" autocomplete="off">
+  <div class="btns"><button class="btn gray" id="cdn_cancel">取消</button><button class="btn" id="cdn_save">保存回源设置</button></div>
 </div>
 
 <!-- ★ 域名已改为仪表板内嵌展示框 (#panel_domains), 原 mDomains 弹窗已删除 -->
@@ -1853,6 +2004,7 @@ $('acc_sel').addEventListener('change',async function(){
     await Promise.all([loadList(),initZones()]); // 列表 + 域名下拉都随账号刷新
     if(dashView==='domains'||dashView.indexOf('workers')===0)loadDomains(true);
     if(curView==='workers')loadWorkerMgr(true);
+    if(curView==='cdn')loadCdnMgr(true);
   }finally{setBusy(false)}
   loadTg();
   loadMeta();
@@ -1955,9 +2107,10 @@ function show(v){
   curView=v;
   document.querySelectorAll('.nav a').forEach(function(a){a.className=a.dataset.v===v?'on':''});
   document.querySelectorAll('.view').forEach(function(s){s.className='view'+(s.id==='v-'+v?' on':'')});
-  $('ttl').textContent=({dash:'仪表板',workers:'Worker 管理',tunnels:'Tunnel 管理',tg:'Telegram 配置'})[v]||'';
+  $('ttl').textContent=({dash:'仪表板',workers:'Worker 管理',tunnels:'Tunnel 管理',cdn:'CDN 回源',tg:'Telegram 配置'})[v]||'';
   $('sidenav').className='sidenav';
   if(v==='workers')loadWorkerMgr(false);
+  if(v==='cdn')loadCdnMgr(false);
 }
 document.querySelectorAll('.nav a').forEach(function(a){a.onclick=function(){show(a.dataset.v)}});
 $('menu').onclick=function(){$('sidenav').className='sidenav open'};
@@ -1981,6 +2134,9 @@ function durShort(ms){
 /* ★ 仪表板展示框状态: domains(默认) / all / online / offline */
 var dashView='domains', dashData=null, domainsCache=null, domainsLoading=false;
 var workerCheck={}, workerCheckAt=0, workerChecking=false; // ★ Worker 域名有效性检测结果 (按域名)
+var cdnOrigins={}; // ★ v6 CDN 回源设置 (按主机名, 来自 /api/domains_detail 的 origins)
+var cdnStatus={}; // ★ v8 回源状态 (按主机名, 来自 /api/cdn_status)
+var cdnChecking=false; // ★ v8 状态检测进行中标记
 var PANEL_META={
   domains:{title:'域名管理与绑定状态',hint:'当前账号下托管的域名以及关联的 Tunnel 项目、子域名和本地服务。'},
   all:{title:'隧道状态 · 全部 Tunnel',hint:''},
@@ -2158,6 +2314,9 @@ document.addEventListener('click',function(e){
   if(t.dataset.act==='rmchat')rmChat(t.dataset.chat);
   if(t.dataset.act==='wkinspect')doInspect();
   if(t.dataset.act==='rmdel')rmRoute(t.dataset.host,t.dataset.path);
+  if(t.dataset.act==='cdn-new')openCdn(t.dataset.zone,t.dataset.zname,'');
+  if(t.dataset.act==='cdn-edit')openCdn('','',t.dataset.host);
+  if(t.dataset.act==='cdn-del')delCdn(t.dataset.host);
 });
 
 async function toggleAlert(id,on,up){
@@ -2504,9 +2663,26 @@ function renderDomains(d){
                '</div>';
       }).join('');
     }
+    var cdnList=Object.keys(cdnOrigins).filter(function(h){return h===z.name||h.endsWith('.'+z.name)}).sort();
+    var cdnHtml='<div style="margin-top:10px;border-top:1px dashed var(--line);padding-top:8px;">'+
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><b style="font-size:13px;color:var(--text)">📡 CDN 回源</b>'+
+      '<button class="btn sm" data-act="cdn-new" data-zone="'+esc(z.id)+'" data-zname="'+esc(z.name)+'">＋ 设置回源</button></div>';
+    if(!cdnList.length){
+      cdnHtml+='<div style="color:var(--sub);font-size:12.5px;padding-top:6px;">未设置回源：回源记录（A / CNAME）会真实写入 DNS，端口只记在面板里。</div>';
+    }else{
+      cdnHtml+=cdnList.map(function(h){
+        var o=cdnOrigins[h];
+        return '<div style="margin-top:8px;padding:10px;background:var(--bg);border-radius:8px;font-size:13px;border:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:8px;">'+
+          '<div style="min-width:0"><b style="color:var(--text)">'+esc(h)+'</b> <span style="padding:2px 6px;border-radius:4px;font-size:11px;background:var(--in);color:var(--sub)">'+esc(o.type)+'</span> '+
+          '<span style="color:var(--sub)">→ '+esc(o.target)+'</span><div style="color:var(--sub);margin-top:3px">'+(o.proxied?'🟠 CDN 代理（橙色云）':'⚪ 仅 DNS（灰色云）')+' · 端口: '+(o.port||'未填')+'</div></div>'+
+          '<span style="display:flex;gap:6px;flex:none"><button class="btn sm" data-act="cdn-edit" data-host="'+esc(h)+'">编辑</button>'+
+          '<button class="btn sm red" data-act="cdn-del" data-host="'+esc(h)+'">清除</button></span></div>';
+      }).join('');
+    }
+    cdnHtml+='</div>';
     return '<div class="card" style="margin-bottom:12px;padding:14px;">'+
            '<div style="font-weight:700;font-size:15px;border-bottom:1px solid var(--line);padding-bottom:8px;">🌐 '+esc(z.name)+'</div>'+
-           bindHtml+
+           bindHtml+cdnHtml+
            '</div>';
   }).join('');
 }
@@ -2518,6 +2694,7 @@ async function loadDomains(force){
   try{
     var d=await api('/api/domains_detail');
     domainsCache=d;
+    cdnOrigins=d.origins||{}; // ★ v6
     renderDomains(d);
     updateWorkerCounts();
     runWorkerCheck(false); // ★ 数据到手后自动检测 Worker 绑定域名有效性 (不阻塞当前渲染)
@@ -2574,6 +2751,130 @@ async function runWorkerCheck(force){
   else if(dashView==='domains'&&domainsCache)renderDomains(domainsCache);
   if(curView==='workers')renderWorkerMgr();
 }
+/* ---- ★ v6 CDN 回源设置 ---- */
+function cdnZoneOptions(selId){
+  var zs=(domainsCache&&domainsCache.zones&&domainsCache.zones.length?domainsCache.zones:allZones)||[];
+  $(selId).innerHTML=zs.length?zs.map(function(z){return '<option value="'+esc(z.id)+'">.'+esc(z.name)+'</option>'}).join(''):'<option value="">无可用域名</option>';
+}
+function cdnPreview(){
+  var o=$('cdn_zone').options[$('cdn_zone').selectedIndex];
+  var z=o?o.textContent.replace(/^\./,''):'';
+  var sub=$('cdn_sub').value.trim();
+  $('cdn_pv').innerHTML=z?('<b>'+esc(sub?sub+'.'+z:z)+'</b> → '+esc($('cdn_target').value.trim()||'(未填回源地址)')):'';
+}
+function openCdn(zoneId,zname,host){
+  cdnZoneOptions('cdn_zone');
+  var sub='',zone=zoneId||'';
+  if(host&&cdnOrigins[host]){
+    var o=cdnOrigins[host];
+    var z=(domainsCache&&domainsCache.zones||[]).find(function(x){return host===x.name||host.endsWith('.'+x.name)});
+    zone=z?z.id:zone;
+    sub=z?(host===z.name?'':host.slice(0,-(z.name.length+1))):'';
+    $('cdn_type').value=o.type||'A';
+    $('cdn_target').value=o.target||'';
+    $('cdn_proxied').value=o.proxied?'1':'0';
+    $('cdn_port').value=o.port||'';
+  }else{
+    $('cdn_type').value='A';$('cdn_target').value='';$('cdn_proxied').value='1';$('cdn_port').value='';sub='';
+  }
+  $('cdn_sub').value=sub;
+  if(zone)$('cdn_zone').value=zone;
+  cdnPreview();
+  openModal('mCdn');
+}
+async function saveCdn(){
+  var o=$('cdn_zone').options[$('cdn_zone').selectedIndex];
+  var z=o?o.textContent.replace(/^\./,''):'';
+  var sub=$('cdn_sub').value.trim().replace(/\.$/,'');
+  if(!z){toast('请选择域名','err');return}
+  var host=(sub?sub+'.'+z:z).toLowerCase();
+  var target=$('cdn_target').value.trim();
+  if(!target){toast('请填写回源地址','err');return}
+  setBusy(true,'正在保存回源设置...');
+  try{
+    var d=await api('/api/cdn_origin',{action:'save',hostname:host,type:$('cdn_type').value,target:target,proxied:$('cdn_proxied').value,port:$('cdn_port').value.trim()});
+    cdnOrigins=d.origins||cdnOrigins;
+    closeModal();
+    toast(d.dnsChanged?'回源已保存，DNS 记录已更新':'回源已保存（DNS 本来就是这个值，未改动）');
+    if(curView==='cdn'){renderCdnMgr();refreshCdnStatus();}
+    loadDomains(true);
+  }catch(e){fail(e)}
+  finally{setBusy(false)}
+}
+async function delCdn(host){
+  if(!(await askConfirm('清除 '+host+' 的回源设置？\n面板里的端口记录会删除，DNS 里的回源记录保留（需到 Cloudflare DNS 手动删除）。','清除回源设置','清除')))return;
+  setBusy(true,'正在清除...');
+  try{
+    var d=await api('/api/cdn_origin',{action:'delete',hostname:host});
+    cdnOrigins=d.origins||{};
+    toast('已清除回源设置（DNS 记录保留）');
+    if(curView==='cdn'){renderCdnMgr();refreshCdnStatus();}
+    loadDomains(true);
+  }catch(e){fail(e)}
+  finally{setBusy(false)}
+}
+['cdn_sub','cdn_zone','cdn_target'].forEach(function(i){$(i).addEventListener('input',cdnPreview);$(i).addEventListener('change',cdnPreview)});
+$('cdn_type').addEventListener('change',function(){$('cdn_target').placeholder=this.value==='A'?'源站 IP，如 1.2.3.4':'回源域名，如 origin.example.com';cdnPreview()});
+$('cdn_x').onclick=closeModal;$('cdn_cancel').onclick=closeModal;$('cdn_save').onclick=saveCdn;
+/* ---- ★ v7 CDN 回源独立栏 ---- */
+async function loadCdnMgr(force){
+  if(force)cdnStatus={};
+  if(!domainsCache||force){
+    $('cdn_list').innerHTML='<div class="empty">加载中...</div>';
+    try{await loadDomains(true)}catch(e){}
+  }
+  renderCdnMgr();
+  refreshCdnStatus(); // ★ v8 列表先出（状态显示检测中…），检测结果回来再重绘圆点
+}
+async function refreshCdnStatus(){
+  if(cdnChecking)return;
+  if(!Object.keys(cdnOrigins).length)return;
+  cdnChecking=true;
+  try{
+    var d=await api('/api/cdn_status',{});
+    cdnStatus=d.status||{};
+    if(curView==='cdn')renderCdnMgr();
+  }catch(e){}
+  cdnChecking=false;
+}
+function renderCdnMgr(){
+  var zbox=$('cdn_zones');
+  if(zbox){
+    var zs=(domainsCache&&domainsCache.zones&&domainsCache.zones.length?domainsCache.zones:allZones)||[];
+    var zpill=$('cdn_zones_pill');
+    if(zpill)zpill.textContent='共 '+zs.length+' 个域名';
+    if(!zs.length){
+      zbox.innerHTML='<div class="empty">当前账号下没有任何托管的域名</div>';
+    }else{
+      zbox.innerHTML=zs.map(function(z){
+        var n=Object.keys(cdnOrigins).filter(function(h){return h===z.name||h.endsWith('.'+z.name)}).length;
+        return '<div style="margin-top:8px;padding:10px 12px;background:var(--bg);border-radius:8px;font-size:13px;border:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:8px;">'+
+          '<div style="min-width:0"><b style="color:var(--text);font-size:14px">🌐 '+esc(z.name)+'</b> <span style="color:var(--sub)">'+(n?('已设 '+n+' 条回源'):('未设回源'))+'</span></div>'+
+          '<button class="btn sm" data-act="cdn-new" data-zone="'+esc(z.id)+'" data-zname="'+esc(z.name)+'" style="flex:none">＋ 创建回源</button></div>';
+      }).join('');
+    }
+  }
+  var box=$('cdn_list');if(!box)return;
+  var pill=$('cdn_pill');
+  var hosts=Object.keys(cdnOrigins).sort();
+  if(pill)pill.textContent='共 '+hosts.length+' 条回源设置';
+  if(!hosts.length){
+    box.innerHTML='<div class="empty">暂无回源设置，点上面域名后面的「＋ 创建回源」添加：选主机名、填回源地址和端口，保存后 DNS 记录和面板记录一起落下。</div>';
+    return;
+  }
+  box.innerHTML=hosts.map(function(h){
+    var o=cdnOrigins[h];
+    var st=cdnStatus[h];
+    var dot=st?(st.state==='green'?'#22a06b':(st.state==='yellow'?'#e6a817':'#d93f3f')):'var(--sub)';
+    var note=st?st.note:'检测中…';
+    return '<div style="margin-top:8px;padding:12px;background:var(--bg);border-radius:8px;font-size:13px;border:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:8px;">'+
+      '<div style="min-width:0"><span style="color:'+dot+';font-size:15px" title="'+esc(note)+'">●</span> <b style="color:var(--text);font-size:14px">'+esc(h)+'</b> <span style="padding:2px 6px;border-radius:4px;font-size:11px;background:var(--in);color:var(--sub)">'+esc(o.type)+'</span> '+
+      '<span style="color:var(--sub)">→ '+esc(o.target)+'</span><div style="color:var(--sub);margin-top:3px">'+(o.proxied?'🟠 CDN 代理（橙色云）':'⚪ 仅 DNS（灰色云）')+' · 端口: '+(o.port||'未填')+' · '+esc(note)+'</div></div>'+
+      '<span style="display:flex;gap:6px;flex:none"><button class="btn sm" data-act="cdn-edit" data-host="'+esc(h)+'">编辑</button>'+
+      '<button class="btn sm red" data-act="cdn-del" data-host="'+esc(h)+'">清除</button></span></div>';
+  }).join('');
+}
+$('cdn_reload').onclick=function(){loadCdnMgr(true)};
 /* ---- ★ Worker 管理页: 按域名分组项目 + 跳转 Cloudflare 后台 ---- */
 function cfWorkerUrl(service,environment){
   var acc=curAcc||envAccId;
