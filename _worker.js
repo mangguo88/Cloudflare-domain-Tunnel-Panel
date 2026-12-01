@@ -1688,9 +1688,9 @@ background:var(--side2);color:var(--sub);font-size:12px;line-height:1;cursor:poi
         <div class="card">
           <h3><span>CDN 回源</span><span class="pill" id="cdn_pill">-</span></h3>
           <div class="hint">全部域名下已设置的 CDN 回源（按主机名）：回源记录（A / CNAME + 代理开关）真实写入 DNS，端口只记在面板里；点「编辑」改，「清除」只删面板记录、DNS 记录保留。</div>
-<div class="hint" style="margin-top:6px">🟢 绿，正常使用中：DNS 里的记录和面板设置一致、代理开着、再去探测 https://主机名/ 能通，后面会写 HTTP 状态和耗时；<br>🟡 黄，不使用：代理关着（仅 DNS，没走 CDN 回源），这种不探测；<br>🔴 红，失效：DNS 里没有这条记录、内容被改得和面板不一致、代理状态不一致，或者探测不通，后面会写具体原因。</div>
           <div style="display:flex;justify-content:flex-end;margin-bottom:6px"><button class="btn sm" data-act="cdn-new">＋ 设置回源</button><button class="btn sm" id="cdn_reload" style="margin-left:6px">↻ 重新加载</button></div>
           <div id="cdn_list"><div class="empty">加载中...</div></div>
+          <div class="hint" style="margin-top:6px">🟢 绿，正常使用中：DNS 里的记录和面板设置一致、代理开着、再去探测 https://主机名/ 能通，后面会写 HTTP 状态和耗时；<br>🟡 黄，不使用：代理关着（仅 DNS，没走 CDN 回源），这种不探测；<br>🔴 红，失效：DNS 里没有这条记录、内容被改得和面板不一致、代理状态不一致，或者探测不通，后面会写具体原因。</div>
         </div>
       </section>
 
@@ -2802,7 +2802,7 @@ async function saveCdn(){
   finally{setBusy(false)}
 }
 async function delCdn(host){
-  if(!(await askConfirm('清除 '+host+' 的回源设置？\n面板里的端口记录会删除，DNS 里的回源记录保留（需到 Cloudflare DNS 手动删除）。','清除回源设置','清除')))return;
+  if(!(await askConfirm('清除 '+host+' 的回源设置？\\n面板里的端口记录会删除，DNS 里的回源记录保留（需到 Cloudflare DNS 手动删除）。','清除回源设置','清除')))return;
   setBusy(true,'正在清除...');
   try{
     var d=await api('/api/cdn_origin',{action:'delete',hostname:host});
