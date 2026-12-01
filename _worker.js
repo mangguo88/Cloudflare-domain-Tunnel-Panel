@@ -3,6 +3,11 @@
 // v7 (2026-11-30): 侧栏 Tunnel 管理下单独加 CDN 回源栏（独立视图，复用 v6 弹窗与 /api/cdn_origin）
 // v8 (2026-11-30): CDN 栏顶部列全部域名+创建回源，下面统一列表带绿/黄/红状态圆点（/api/cdn_status 检测）
 // v8 补（2026-11-30，aa 定）：三色状态说明写进 CDN 回源栏提示区
+// v9 (2026-12-01)：修 delCdn 确认框字符串换行符写错导致下发后脚本解析失败
+// v10 (2026-12-01)：CDN 回源三色说明移到卡片底部
+// v11 (2026-12-01)：回源设置弹窗加 SSL 模式（整个区域，/api/cdn_ssl 读/改）
+// v12 (2026-12-01)：回源端口改成下拉选择（HTTP 系/HTTPS 系，跟 SSL 模式联动）
+// v13 (2026-12-01)：去掉 443 系端口选项，下拉只留 HTTP 系 + 自定义（443 回源不做）
 // 环境变量 (Settings → Variables and Secrets):
 //   CF_ACCOUNT_ID    账户 ID，创建token时显示
 //   CF_API_TOKEN     API 令牌, 权限: 
@@ -1155,6 +1160,24 @@ async function handleApi(request, env, path) {
     return json({ ok: true, hostname, dnsChanged, origin: rec, origins });
   }
 
+  // ★ v11 CDN 回源 SSL 模式: 读/改整个区域的 SSL 加密模式 (Cloudflare API, 需 Zone Settings 权限)
+  if (path === "/api/cdn_ssl") {
+    const action = str(d.action);
+    const zoneId = str(d.zone);
+    const zones = await listZones(env);
+    const zone = zones.find(function(z){ return z.id === zoneId; });
+    if (!zone) return json({ error: "找不到该域名区域" }, 400);
+    if (action === "get") {
+      const r = await cf(env, `/zones/${zone.id}/settings/ssl`);
+      return json({ ok: true, zone: zone.id, value: r.value });
+    }
+    if (action !== "set") return json({ error: "未知操作" }, 400);
+    const value = str(d.value);
+    if (["off", "flexible", "full", "full_strict"].indexOf(value) < 0) return json({ error: "SSL 模式只能是 off / flexible / full / full_strict" }, 400);
+    const r = await cf(env, `/zones/${zone.id}/settings/ssl`, "PATCH", { value });
+    return json({ ok: true, zone: zone.id, value: r.value });
+  }
+
   // ★ v8 CDN 回源状态检测: 只在 CDN 栏打开时调, 不拖慢仪表板
   if (path === "/api/cdn_status") {
     const origins = await getCdnOrigins(env, acc);
@@ -1850,8 +1873,13 @@ background:var(--side2);color:var(--sub);font-size:12px;line-height:1;cursor:poi
   <input id="cdn_target" placeholder="A: 源站 IP，如 1.2.3.4；CNAME: 回源域名" autocapitalize="off" autocomplete="off" spellcheck="false">
   <label>代理状态</label>
   <select id="cdn_proxied"><option value="1">开启 CDN 代理（橙色云，走 CDN 回源）</option><option value="0">仅 DNS（灰色云，不走 CDN）</option></select>
+  <label>SSL 模式（整个域名区域）</label>
+  <select id="cdn_ssl"><option value="flexible">灵活 Flexible（CF 回源走 http，源站不用开 443）</option><option value="full">完全 Full（CF 回源走 https，源站 443 要配证书）</option><option value="full_strict">完全（严格）Full Strict（源站 443 须是受信任证书）</option><option value="off">关闭 Off（不加密）</option></select>
+  <div class="hint" style="margin-top:4px">这是整个域名的设置，改了影响该域名下所有主机名；选“灵活”就是把 SSL 模式改成 Flexible。</div>
   <label>回源端口（只记面板，不写 DNS）</label>
-  <input id="cdn_port" placeholder="如 8080（可空）" inputmode="numeric" autocomplete="off">
+  <select id="cdn_port"></select>
+  <input id="cdn_port_custom" placeholder="自定义端口（1-65535）" inputmode="numeric" autocomplete="off" style="display:none;margin-top:6px">
+  <div class="hint" style="margin-top:4px">回源端口只用 HTTP 系端口（80、8080、8880、2052、2082、2086、2095），不用配证书；443 系端口回源暂不支持。</div>
   <div class="btns"><button class="btn gray" id="cdn_cancel">取消</button><button class="btn" id="cdn_save">保存回源设置</button></div>
 </div>
 
@@ -2137,6 +2165,25 @@ var workerCheck={}, workerCheckAt=0, workerChecking=false; // ★ Worker 域名�
 var cdnOrigins={}; // ★ v6 CDN 回源设置 (按主机名, 来自 /api/domains_detail 的 origins)
 var cdnStatus={}; // ★ v8 回源状态 (按主机名, 来自 /api/cdn_status)
 var cdnChecking=false; // ★ v8 状态检测进行中标记
+var cdnSslCur=''; // ★ v11 回源弹窗当前区域的 SSL 模式（打开弹窗时读到，空=没读到，保存时不碰 SSL）
+function sslLabel(v){return {flexible:'灵活',full:'完全',full_strict:'完全（严格）',off:'关闭'}[v]||v}
+var CDN_PORTS_HTTP=['80','8080','8880','2052','2082','2086','2095']; // ★ v13 Cloudflare HTTP 回源端口（只留 HTTP 系，443 系已去掉）
+function cdnPortValue(){var v=$('cdn_port').value;if(v==='custom')return $('cdn_port_custom').value.trim();return v;}
+function buildCdnPortSel(keep){
+  var cur=(keep!==undefined?keep:cdnPortValue())||'';
+  var list=CDN_PORTS_HTTP;
+  $('cdn_port').innerHTML=list.map(function(p){return '<option value="'+p+'">'+p+'</option>'}).join('')+'<option value="custom">自定义…</option>';
+  if(list.indexOf(cur)>=0){$('cdn_port').value=cur;$('cdn_port_custom').style.display='none';$('cdn_port_custom').value='';}
+  else if(cur){$('cdn_port').value='custom';$('cdn_port_custom').style.display='';$('cdn_port_custom').value=cur;}
+  else{$('cdn_port').value='8080';$('cdn_port_custom').style.display='none';$('cdn_port_custom').value='';}
+}
+function syncCdnPortToSsl(){buildCdnPortSel();} // ★ v13 只剩 HTTP 系，SSL 切换不再换端口，只重建列表保住当前值
+function loadCdnSsl(){
+  var zid=$('cdn_zone').value||'';
+  cdnSslCur='';
+  if(!zid)return;
+  api('/api/cdn_ssl',{action:'get',zone:zid}).then(function(r){cdnSslCur=r.value||'';if(r.value){$('cdn_ssl').value=r.value;syncCdnPortToSsl();}}).catch(function(){});
+}
 var PANEL_META={
   domains:{title:'域名管理与绑定状态',hint:'当前账号下托管的域名以及关联的 Tunnel 项目、子域名和本地服务。'},
   all:{title:'隧道状态 · 全部 Tunnel',hint:''},
@@ -2773,13 +2820,14 @@ function openCdn(zoneId,zname,host){
     $('cdn_type').value=o.type||'A';
     $('cdn_target').value=o.target||'';
     $('cdn_proxied').value=o.proxied?'1':'0';
-    $('cdn_port').value=o.port||'';
   }else{
-    $('cdn_type').value='A';$('cdn_target').value='';$('cdn_proxied').value='1';$('cdn_port').value='';sub='';
+    $('cdn_type').value='A';$('cdn_target').value='';$('cdn_proxied').value='1';sub='';
   }
   $('cdn_sub').value=sub;
   if(zone)$('cdn_zone').value=zone;
+  buildCdnPortSel(host&&cdnOrigins[host]?(cdnOrigins[host].port==null?'':String(cdnOrigins[host].port)):'');
   cdnPreview();
+  loadCdnSsl();
   openModal('mCdn');
 }
 async function saveCdn(){
@@ -2792,10 +2840,16 @@ async function saveCdn(){
   if(!target){toast('请填写回源地址','err');return}
   setBusy(true,'正在保存回源设置...');
   try{
-    var d=await api('/api/cdn_origin',{action:'save',hostname:host,type:$('cdn_type').value,target:target,proxied:$('cdn_proxied').value,port:$('cdn_port').value.trim()});
+    var d=await api('/api/cdn_origin',{action:'save',hostname:host,type:$('cdn_type').value,target:target,proxied:$('cdn_proxied').value,port:cdnPortValue()});
     cdnOrigins=d.origins||cdnOrigins;
+    var msg=d.dnsChanged?'回源已保存，DNS 记录已更新':'回源已保存（DNS 本来就是这个值，未改动）';
+    var sslVal=$('cdn_ssl').value;
+    if(sslVal&&cdnSslCur&&sslVal!==cdnSslCur){
+      try{var s=await api('/api/cdn_ssl',{action:'set',zone:$('cdn_zone').value,value:sslVal});cdnSslCur=s.value||sslVal;msg+='；SSL 模式已改成 '+sslLabel(s.value||sslVal);}
+      catch(e2){msg+='；但 SSL 模式没改成：'+(e2.message||'改失败');}
+    }
     closeModal();
-    toast(d.dnsChanged?'回源已保存，DNS 记录已更新':'回源已保存（DNS 本来就是这个值，未改动）');
+    toast(msg);
     if(curView==='cdn'){renderCdnMgr();refreshCdnStatus();}
     loadDomains(true);
   }catch(e){fail(e)}
@@ -2814,6 +2868,9 @@ async function delCdn(host){
   finally{setBusy(false)}
 }
 ['cdn_sub','cdn_zone','cdn_target'].forEach(function(i){$(i).addEventListener('input',cdnPreview);$(i).addEventListener('change',cdnPreview)});
+$('cdn_zone').addEventListener('change',loadCdnSsl);
+$('cdn_ssl').addEventListener('change',syncCdnPortToSsl);
+$('cdn_port').addEventListener('change',function(){if(this.value==='custom'){$('cdn_port_custom').style.display='';$('cdn_port_custom').focus();}else{$('cdn_port_custom').style.display='none';$('cdn_port_custom').value='';}});
 $('cdn_type').addEventListener('change',function(){$('cdn_target').placeholder=this.value==='A'?'源站 IP，如 1.2.3.4':'回源域名，如 origin.example.com';cdnPreview()});
 $('cdn_x').onclick=closeModal;$('cdn_cancel').onclick=closeModal;$('cdn_save').onclick=saveCdn;
 /* ---- ★ v7 CDN 回源独立栏 ---- */
