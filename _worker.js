@@ -8,6 +8,7 @@
 // v11 (2026-12-01)：回源设置弹窗加 SSL 模式（整个区域，/api/cdn_ssl 读/改）
 // v12 (2026-12-01)：回源端口改成下拉选择（HTTP 系/HTTPS 系，跟 SSL 模式联动）
 // v13 (2026-12-01)：去掉 443 系端口选项，下拉只留 HTTP 系 + 自定义（443 回源不做）
+// v14 (2026-12-01)：端口处说明加上默认端口 8080
 // 环境变量 (Settings → Variables and Secrets):
 //   CF_ACCOUNT_ID    账户 ID，创建token时显示
 //   CF_API_TOKEN     API 令牌, 权限: 
@@ -1879,7 +1880,7 @@ background:var(--side2);color:var(--sub);font-size:12px;line-height:1;cursor:poi
   <label>回源端口（只记面板，不写 DNS）</label>
   <select id="cdn_port"></select>
   <input id="cdn_port_custom" placeholder="自定义端口（1-65535）" inputmode="numeric" autocomplete="off" style="display:none;margin-top:6px">
-  <div class="hint" style="margin-top:4px">回源端口只用 HTTP 系端口（80、8080、8880、2052、2082、2086、2095），不用配证书；443 系端口回源暂不支持。</div>
+  <div class="hint" style="margin-top:4px">回源端口只用 HTTP 系端口（80、8080、8880、2052、2082、2086、2095），默认端口 8080，不用配证书；443 系端口回源暂不支持。</div>
   <div class="btns"><button class="btn gray" id="cdn_cancel">取消</button><button class="btn" id="cdn_save">保存回源设置</button></div>
 </div>
 
